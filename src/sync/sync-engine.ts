@@ -184,6 +184,14 @@ export class SyncEngine {
    * is exactly what it is not allowed to do.
    */
   async push(): Promise<void> {
+    await this.pushLocal();
+  }
+
+  /**
+   * {@link push}, naming the tree that supplies what this browser cannot hold when that is
+   * not the cached one (see {@link localBookmarks}).
+   */
+  private async pushLocal(reference?: readonly Bookmark[]): Promise<void> {
     const { api, info } = await this.requireSync();
     await this.requireDirection('push');
 
@@ -191,7 +199,13 @@ export class SyncEngine {
       (await this.getDirection()) === 'push-only'
         ? await api.getLastUpdated(info.syncId)
         : await this.store.getLastUpdated();
-    const newLastUpdated = await this.uploadLocal(api, info.syncId, info.passwordHash, lastUpdated);
+    const newLastUpdated = await this.uploadLocal(
+      api,
+      info.syncId,
+      info.passwordHash,
+      lastUpdated,
+      { reference },
+    );
     await this.store.setLastUpdated(newLastUpdated);
   }
 
@@ -241,12 +255,20 @@ export class SyncEngine {
     const local = await this.localBookmarks();
 
     const merged = threeWayMerge(base, local, remoteTree);
-    await this.applyRemote(merged);
+    await this.writeLocal(merged);
+    // Until the upload succeeds, what this device shares with the service is the revision
+    // it just merged in, not the merge itself. Caching the merge here would make a failed
+    // upload look synced, and the next pull would erase the local edits it carries. Only
+    // recorded once the browser holds the merge: any earlier, and an interruption would
+    // make the remote's additions look like local deletions.
+    await this.store.setCachedBookmarks(canonicalizeBookmarks(remoteTree));
+    await this.store.setLastUpdated(remote.lastUpdated);
     const newLastUpdated = await this.uploadLocal(
       api,
       info.syncId,
       info.passwordHash,
       remote.lastUpdated,
+      { reference: merged },
     );
     await this.store.setLastUpdated(newLastUpdated);
     return 'merged';
@@ -356,9 +378,9 @@ export class SyncEngine {
 
   /**
    * Replaces the browser's bookmarks with a restored tree (e.g. from a backup file) and,
-   * when sync is enabled, uploads it so the server converges on the restored state. The
-   * local apply refreshes the cache, so a later auto-pull does not mistake the restore
-   * for an un-pushed local edit. Callers must serialise this against other sync work.
+   * when sync is enabled, uploads it so the server converges on the restored state. If the
+   * upload fails the restored tree stays in the browser as an un-pushed local edit, which
+   * the next sync reconciles. Callers must serialise this against other sync work.
    *
    * Unlike a pull, this replaces the local tree wholesale: nodes this device will not
    * carry (see `syncBookmarklets`) are not preserved, because the user asked for these
@@ -375,11 +397,14 @@ export class SyncEngine {
     // trusting the caller to have done it.
     const restored = acceptBookmarkTree(bookmarks, await this.urlPolicy());
     if (await this.store.isSyncEnabled()) {
-      // applyRemote refreshes the cache; push then uploads the restored tree.
-      await this.applyRemote(restored, false);
-      if ((await this.getDirection()) !== 'pull-only') {
-        await this.push();
+      if ((await this.getDirection()) === 'pull-only') {
+        await this.applyRemote(restored, false);
+        return;
       }
+      // The upload refreshes the cache, and only if it succeeds: until then the restored
+      // tree is an un-pushed local edit, and has to read as one to be retried.
+      await this.writeLocal(restored, false);
+      await this.pushLocal(restored);
     } else {
       await this.provider.setBookmarks(restored);
     }
@@ -526,7 +551,7 @@ export class SyncEngine {
   }
 
   /**
-   * Applies a remote tree to the browser and refreshes the cache.
+   * Replaces the browser's bookmarks, leaving the cache alone.
    *
    * `setBookmarks` is a destructive full-tree write and the tree being written has been
    * sanitised, so a bookmarklet the user keeps in the browser would be erased by it — the
@@ -535,8 +560,25 @@ export class SyncEngine {
    * setting on nothing is excluded in the first place, so there is nothing to put back
    * and the merge decides their fate like any other node's.
    *
-   * The cache stores the tree *without* them, so it still mirrors what the service holds
-   * and {@link isDirty} keeps comparing two sanitised trees.
+   * @param preserveLocalUnsafe pass false for a restore, where replacing the whole local
+   * tree — bookmarklets included — is what the user asked for.
+   */
+  private async writeLocal(bookmarks: Bookmark[], preserveLocalUnsafe = true): Promise<void> {
+    let local = bookmarks;
+    if (preserveLocalUnsafe) {
+      const { removed } = await this.readLocal();
+      local = reinstateRemovedBookmarks(bookmarks, removed);
+    }
+    await this.provider.setBookmarks(local);
+  }
+
+  /**
+   * Applies a remote tree to the browser and refreshes the cache. Only for a tree the
+   * service already holds (or, on a `pull-only` device, will never be sent): caching one
+   * that still has to be uploaded would hide it from {@link isDirty} if the upload failed.
+   *
+   * The cache stores the tree *without* the nodes {@link writeLocal} put back, so it still
+   * mirrors what the service holds and {@link isDirty} keeps comparing two sanitised trees.
    *
    * What is cached is the tree the browser turns out to be holding afterwards, re-read
    * through the provider — not the tree we asked it to hold. The two are not always the
@@ -544,17 +586,9 @@ export class SyncEngine {
    * and it writes nothing at all for a container it has no root for. Caching the intent
    * instead would leave the device dirty the instant a pull finished, so it would push
    * that difference straight back and pull it in again on the next pass, forever.
-   *
-   * @param preserveLocalUnsafe pass false for a restore, where replacing the whole local
-   * tree — bookmarklets included — is what the user asked for.
    */
   private async applyRemote(bookmarks: Bookmark[], preserveLocalUnsafe = true): Promise<void> {
-    let local = bookmarks;
-    if (preserveLocalUnsafe) {
-      const { removed } = await this.readLocal();
-      local = reinstateRemovedBookmarks(bookmarks, removed);
-    }
-    await this.provider.setBookmarks(local);
+    await this.writeLocal(bookmarks, preserveLocalUnsafe);
     const applied = await this.localBookmarks(bookmarks);
     await this.store.setCachedBookmarks(canonicalizeBookmarks(applied));
   }
