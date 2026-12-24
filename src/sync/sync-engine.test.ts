@@ -12,6 +12,7 @@ import {
 import { encryptData, getPasswordHash } from '../crypto/crypto';
 import {
   InvalidCredentialsError,
+  NetworkError,
   SyncConflictError,
   SyncDirectionError,
   SyncNotEnabledError,
@@ -1527,5 +1528,115 @@ describe('SyncEngine containers a device cannot hold', () => {
     const toolbar = uploaded.find((c) => c.title === BookmarkContainer.Toolbar);
     expect(stripIds(toolbar?.children ?? [])).toEqual([{ title: 'X', url: 'https://x.org/' }]);
     expect(await firefox.engine.sync()).toBe('idle');
+  });
+});
+
+describe('SyncEngine when the upload after a local apply fails', () => {
+  const other = (...names: string[]): Bookmark[] => [
+    {
+      title: BookmarkContainer.Other,
+      children: names.map((name) => ({ title: name, url: `https://${name}.example/` })),
+    },
+  ];
+  const names = (tree: Bookmark[]) =>
+    (tree.find(({ title }) => title === BookmarkContainer.Other)?.children ?? [])
+      .map(({ title }) => title)
+      .sort();
+
+  /** A device in sync at T1 on `shared`, against a service whose next upload can be failed. */
+  async function setup() {
+    const hash = await getPasswordHash('pw', SYNC_ID);
+    let revision = 1;
+    let payload = await encryptData(serializeBookmarks(other('shared')), hash);
+    let failure: Error | undefined;
+    const api = fakeApi({
+      getLastUpdated: vi.fn(async () => `T${revision}`),
+      getSync: vi.fn(async () => ({
+        bookmarks: payload,
+        version: APP_VERSION,
+        lastUpdated: `T${revision}`,
+      })),
+      updateSync: vi.fn(async (_id: string, bookmarks: string, lastUpdated?: string) => {
+        if (failure) {
+          const error = failure;
+          failure = undefined;
+          throw error;
+        }
+        if (lastUpdated !== `T${revision}`) {
+          throw new SyncConflictError();
+        }
+        payload = bookmarks;
+        revision += 1;
+        return `T${revision}`;
+      }),
+    });
+    const built = buildEngine(api);
+    await built.engine.enableExistingSync(SERVICE_URL, SYNC_ID, 'pw');
+    return {
+      ...built,
+      failNextUpload: (error: Error) => {
+        failure = error;
+      },
+      /** Another device replaces the synced tree. */
+      publish: async (tree: Bookmark[]) => {
+        payload = await encryptData(serializeBookmarks(tree), hash);
+        revision += 1;
+      },
+      synced: async () => {
+        const { decryptData } = await import('../crypto/crypto');
+        return names(deserializeBookmarks(await decryptData(payload, hash)));
+      },
+    };
+  }
+
+  it('still uploads the merged edit when the service has not moved on', async () => {
+    const { engine, provider, failNextUpload, publish, synced } = await setup();
+    await publish(other('shared', 'remote'));
+    provider.bookmarks = other('shared', 'local');
+    failNextUpload(new NetworkError());
+    await expect(engine.sync()).rejects.toBeInstanceOf(NetworkError);
+
+    expect(await engine.isDirty()).toBe(true);
+    expect(await engine.sync()).toBe('pushed');
+    expect(names(provider.bookmarks)).toEqual(['local', 'remote', 'shared']);
+    expect(await synced()).toEqual(['local', 'remote', 'shared']);
+    expect(await engine.sync()).toBe('idle');
+  });
+
+  it('keeps the merged edit when the service changed again meanwhile', async () => {
+    const { engine, provider, failNextUpload, publish, synced } = await setup();
+    await publish(other('shared', 'remote'));
+    provider.bookmarks = other('shared', 'local');
+    failNextUpload(new SyncConflictError());
+    await expect(engine.sync()).rejects.toBeInstanceOf(SyncConflictError);
+
+    // Drops the bookmark the failed merge had just taken in, and adds another. The retry
+    // has to merge from the revision it already applied, or `remote` would look like an
+    // addition of this device's and come back.
+    await publish(other('shared', 'later'));
+    expect(await engine.sync()).toBe('merged');
+    expect(names(provider.bookmarks)).toEqual(['later', 'local', 'shared']);
+    expect(await synced()).toEqual(['later', 'local', 'shared']);
+  });
+
+  it('retries a restore the service never received', async () => {
+    const { engine, provider, failNextUpload, synced } = await setup();
+    failNextUpload(new NetworkError());
+    await expect(engine.restore(other('restored'))).rejects.toBeInstanceOf(NetworkError);
+
+    expect(await engine.sync()).toBe('pushed');
+    expect(names(provider.bookmarks)).toEqual(['restored']);
+    expect(await synced()).toEqual(['restored']);
+  });
+
+  it('does not lose an unsent restore to a later remote change', async () => {
+    const { engine, provider, failNextUpload, publish, synced } = await setup();
+    failNextUpload(new NetworkError());
+    await expect(engine.restore(other('restored'))).rejects.toBeInstanceOf(NetworkError);
+
+    await publish(other('shared', 'later'));
+    expect(await engine.sync()).toBe('merged');
+    expect(names(provider.bookmarks)).toEqual(['later', 'restored']);
+    expect(await synced()).toEqual(['later', 'restored']);
   });
 });
