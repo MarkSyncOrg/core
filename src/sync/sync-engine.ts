@@ -28,6 +28,8 @@ import {
   SyncDirectionError,
   SyncNotEnabledError,
   SyncNotFoundError,
+  SyncNotUploadedError,
+  UnexpectedResponseError,
 } from '../errors.js';
 import type { HeldBackBookmark, SyncDirection, SyncInfo, SyncStore } from '../storage/sync-store.js';
 import type { BookmarkProvider } from './bookmark-provider.js';
@@ -132,7 +134,9 @@ export class SyncEngine {
 
   /**
    * Enables sync against an existing sync ID, downloading and applying its bookmarks.
-   * Throws InvalidCredentialsError if the password cannot decrypt the data.
+   * Throws InvalidCredentialsError if the password cannot decrypt the data, and
+   * SyncNotUploadedError if there is no data: nothing could then tell a wrong password,
+   * and this device's first upload would make it the sync's own.
    *
    * A `push-only` device joins the other way round: it uploads its own tree instead of
    * applying the service's, because a device that is never allowed to receive must not
@@ -150,10 +154,16 @@ export class SyncEngine {
     const api = this.createApi(serviceUrl);
     await api.getInfo();
 
+    const remote = await api.getSync(syncId);
+    if (!remote.bookmarks) {
+      throw new SyncNotUploadedError(
+        'This sync has no bookmarks yet, so the password cannot be checked. ' +
+          'Finish the first upload on the device that created it, or create a new sync',
+      );
+    }
     const policy = await this.urlPolicy();
     const passwordHash = await getPasswordHash(password, syncId);
     const info = { serviceUrl, syncId, passwordHash };
-    const remote = await api.getSync(syncId);
     const { bookmarks, removed } = await this.decryptBookmarks(
       remote.bookmarks,
       passwordHash,
@@ -273,6 +283,7 @@ export class SyncEngine {
     // Both sides changed: download remote, three-way merge against the cached base,
     // apply the result locally, then upload it against the timestamp we merged from.
     const remote = await api.getSync(info.syncId);
+    await this.requirePayload(remote.bookmarks);
     const { bookmarks: remoteTree, removed } = await this.decryptBookmarks(
       remote.bookmarks,
       info.passwordHash,
@@ -381,14 +392,17 @@ export class SyncEngine {
   /**
    * Conflict recovery: overwrites the server with this device's current bookmarks,
    * bypassing conflict detection by uploading against the server's latest timestamp.
-   * Use when a device is stuck in conflict and the local copy is the source of truth.
+   * Use when a device is stuck in conflict and the local copy is the source of truth, or
+   * when the service has lost the sync's payload.
    */
   async forcePush(): Promise<void> {
     const { api, info, policy } = await this.requireSync();
     await this.requireDirection('push');
     const remoteLastUpdated = await api.getLastUpdated(info.syncId);
-    const newLastUpdated = await this.uploadLocal(api, info, policy, remoteLastUpdated,
-    );
+    const heldBack = await this.heldBackAt(api, info, policy, remoteLastUpdated, true);
+    const newLastUpdated = await this.uploadLocal(api, info, policy, remoteLastUpdated, {
+      heldBack,
+    });
     await this.store.setLastUpdated(newLastUpdated);
   }
 
@@ -573,6 +587,7 @@ export class SyncEngine {
   private async recordedHeldBack(
     api: ApiClient,
     info: SyncInfo,
+    overwriting = false,
   ): Promise<HeldBackBookmark[] | undefined> {
     const recorded = await this.store.getHeldBackBookmarks();
     if (recorded) {
@@ -581,6 +596,9 @@ export class SyncEngine {
     const remote = await api.getSync(info.syncId);
     if (remote.lastUpdated !== (await this.store.getLastUpdated())) {
       return undefined;
+    }
+    if (!overwriting) {
+      await this.requirePayload(remote.bookmarks);
     }
     const tree = await this.readableRemote(remote.bookmarks, info.passwordHash);
     const { bookmarks: cached } = await this.readCached({ allowBookmarklets: true });
@@ -598,8 +616,9 @@ export class SyncEngine {
     api: ApiClient,
     info: SyncInfo,
     policy: BookmarkUrlPolicy,
+    overwriting = false,
   ): Promise<HeldBackBookmark[]> {
-    const recorded = (await this.recordedHeldBack(api, info)) ?? [];
+    const recorded = (await this.recordedHeldBack(api, info, overwriting)) ?? [];
     return [...recorded, ...(await this.readCached(policy)).removed];
   }
 
@@ -628,22 +647,34 @@ export class SyncEngine {
   /**
    * The nodes an upload against `lastUpdated` has to carry for the devices that do have
    * them. Read from the service when that is not the revision this device last saw (a
-   * `push-only` upload, a force push), since the record describes another one.
+   * `push-only` upload, a force push), since the record describes another one. The record
+   * is still the best there is when the service has lost its payload.
+   *
+   * @param overwriting pass true to go on when neither knows, which is for the user to
+   * decide: other devices' bookmarklets may then be lost.
    */
   private async heldBackAt(
     api: ApiClient,
     info: SyncInfo,
     policy: BookmarkUrlPolicy,
     lastUpdated: string | undefined,
+    overwriting = false,
   ): Promise<HeldBackBookmark[]> {
     if (lastUpdated === (await this.store.getLastUpdated())) {
-      return this.heldBack(api, info, policy);
+      return this.heldBack(api, info, policy, overwriting);
     }
-    const recorded = (await this.store.getHeldBackBookmarks()) ?? [];
+    const known = await this.store.getHeldBackBookmarks();
+    const recorded = known ?? [];
     const refusedUrls = new Set(
       recorded.filter(({ refused }) => refused).map(({ bookmark }) => bookmark.url),
     );
     const remote = await api.getSync(info.syncId);
+    if (!remote.bookmarks) {
+      if (!known && !overwriting) {
+        await this.requirePayload(remote.bookmarks);
+      }
+      return [...recorded, ...(await this.readCached(policy)).removed];
+    }
     const tree = await this.readableRemote(remote.bookmarks, info.passwordHash);
     return sanitizeBookmarkTreeWithReport(tree).removed.map((node) =>
       refusedUrls.has(node.bookmark.url) ? { ...node, refused: true } : node,
@@ -778,6 +809,7 @@ export class SyncEngine {
     policy: BookmarkUrlPolicy,
   ): Promise<void> {
     const remote = await api.getSync(info.syncId);
+    await this.requirePayload(remote.bookmarks);
     const { bookmarks, removed } = await this.decryptBookmarks(
       remote.bookmarks,
       info.passwordHash,
@@ -785,6 +817,25 @@ export class SyncEngine {
     );
     await this.applyRemote(bookmarks, removed, policy);
     await this.store.setLastUpdated(remote.lastUpdated);
+  }
+
+  /**
+   * Throws if the service sent no payload for a sync that has had one. Every client uploads
+   * an encrypted tree, even when it holds no bookmarks, so this is a fault of the service
+   * and not a deletion: applying it would erase this device's bookmarks. Only a device that
+   * joined a sync before its first upload, as earlier versions allowed, may still see it.
+   */
+  private async requirePayload(encrypted: string): Promise<void> {
+    if (encrypted) {
+      return;
+    }
+    const cached = await this.store.getCachedBookmarks();
+    const heldBack = await this.store.getHeldBackBookmarks();
+    if (cached === undefined || deserializeBookmarks(cached).length > 0 || heldBack?.length) {
+      throw new UnexpectedResponseError(
+        'The service returned no data for this sync, so nothing was changed on this device',
+      );
+    }
   }
 
   /** Decrypts a payload, split into what this device carries and what it holds back. */

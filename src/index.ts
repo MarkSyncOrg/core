@@ -152,6 +152,7 @@ export {
   InvalidServiceError,
   UnsupportedApiVersionError,
   SyncNotFoundError,
+  SyncNotUploadedError,
   NotAcceptingNewSyncsError,
   DailyNewSyncLimitReachedError,
   SyncConflictError,
