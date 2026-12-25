@@ -18,7 +18,7 @@
 // sync (MarkSyncOrg/app-next#37): they are unrenderable, not unsafe.
 
 import { InvalidBookmarkDataError } from '../errors.js';
-import { type Bookmark, SEPARATOR_URL } from './bookmark.js';
+import { type Bookmark, BookmarkContainer, getContainer, SEPARATOR_URL } from './bookmark.js';
 
 /**
  * Maximum nesting depth accepted in a bookmark tree.
@@ -321,6 +321,8 @@ function copyTree(bookmarks: Bookmark[]): Bookmark[] {
  * came out of: each node goes back into the folder whose title path it was under, at the
  * index it held. If a folder along that path no longer exists, the node lands at the end
  * of the deepest folder that does — data is kept even when its surroundings have changed.
+ * A missing top-level container is recreated instead: a browser has nowhere to put a
+ * bookmark outside its containers, so one left at the top level would be lost there.
  *
  * Returns a new tree; the input is not modified.
  */
@@ -336,10 +338,16 @@ export function reinstateRemovedBookmarks(
   for (const { bookmark, path, index } of removed) {
     let siblings = result;
     let exact = true;
+    const container = Object.values(BookmarkContainer).find((name) => name === path[0]);
+    if (container) {
+      getContainer(container, result, true);
+    }
     for (const title of path) {
       // Only a folder can hold children; a leaf that happens to share the title is not
       // the folder we are looking for.
-      const folder = siblings.find((node) => node.title === title && node.url === undefined);
+      const folder = siblings.find(
+        (node) => (node.title ?? '') === title && node.url === undefined,
+      );
       if (!folder) {
         exact = false;
         break;
@@ -351,6 +359,26 @@ export function reinstateRemovedBookmarks(
   }
 
   return result;
+}
+
+/**
+ * The executable nodes of `tree` (see {@link EXECUTABLE_URL_SCHEMES}) and any other node
+ * outside the default policy that `holder` does not have in the same folder.
+ */
+export function bookmarksMissingFrom(
+  tree: Bookmark[],
+  holder: Bookmark[],
+): RemovedBookmark[] {
+  const keyOf = ({ bookmark, path }: RemovedBookmark) => JSON.stringify([path, bookmark.url]);
+  const held = new Map<string, number>();
+  for (const node of sanitizeBookmarkTreeWithReport(holder).removed) {
+    held.set(keyOf(node), (held.get(keyOf(node)) ?? 0) + 1);
+  }
+  return sanitizeBookmarkTreeWithReport(tree).removed.filter((node) => {
+    const left = held.get(keyOf(node)) ?? 0;
+    held.set(keyOf(node), left - 1);
+    return left <= 0;
+  });
 }
 
 /** Validates then sanitises an untrusted tree — the standard trust-boundary entry point. */

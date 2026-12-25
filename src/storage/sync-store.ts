@@ -1,3 +1,4 @@
+import type { RemovedBookmark } from '../bookmarks/validate.js';
 import type { StorageArea } from './storage-area.js';
 
 /** Credentials and endpoint for the active sync. */
@@ -11,6 +12,15 @@ export interface SyncInfo {
    * stored — only this derived key, matching the legacy client.
    */
   passwordHash: string;
+}
+
+/** A node the service holds and this device does not have (see `getHeldBackBookmarks`). */
+export interface HeldBackBookmark extends RemovedBookmark {
+  /**
+   * The policy accepted it but the browser did not store it: Firefox takes no `javascript:`
+   * bookmarks through its API. Applying it again would achieve nothing.
+   */
+  refused?: boolean;
 }
 
 /** Maps a local browser bookmark node ID to its position in the synced tree. */
@@ -27,6 +37,7 @@ const SYNC_KEYS = {
   syncEnabled: 'syncEnabled',
   bookmarkIdMappings: 'bookmarkIdMappings',
   cachedBookmarks: 'cachedBookmarks',
+  heldBackBookmarks: 'heldBackBookmarks',
 } as const;
 
 // User preferences, persisted across enable/disable.
@@ -66,8 +77,9 @@ export interface Settings {
    *
    * Off by default, and it is a security decision rather than a taste one: anyone who
    * can write the sync, or hand over a backup file, can put an executable URL in the
-   * bookmark bar of every device that has this on. Local bookmarklets are kept on the
-   * device either way, they are simply not uploaded while this is off.
+   * bookmark bar of every device that has this on. While it is off, this device's own
+   * bookmarklets stay on it without being uploaded, and the ones other devices put in the
+   * sync stay in the sync without being applied here.
    */
   syncBookmarklets: boolean;
 }
@@ -135,6 +147,29 @@ export class SyncStore {
 
   setCachedBookmarks(canonical: string): Promise<void> {
     return this.area.set(SYNC_KEYS.cachedBookmarks, canonical);
+  }
+
+  /**
+   * What the last-synced revision holds that this device does not have, because its URL
+   * policy excludes it or its browser refused it. Undefined when not known: state written
+   * before 0.8.0, or a write of the cache that was interrupted.
+   */
+  getHeldBackBookmarks(): Promise<HeldBackBookmark[] | undefined> {
+    return this.area.get<HeldBackBookmark[]>(SYNC_KEYS.heldBackBookmarks);
+  }
+
+  /**
+   * Replaces the cached tree and the record that goes with it. The record is dropped first,
+   * so that an interruption leaves it unknown rather than describing another tree.
+   */
+  async setCachedState(canonical: string, heldBack: readonly HeldBackBookmark[]): Promise<void> {
+    await this.area.remove(SYNC_KEYS.heldBackBookmarks);
+    await this.setCachedBookmarks(canonical);
+    await this.setHeldBackBookmarks(heldBack);
+  }
+
+  setHeldBackBookmarks(heldBack: readonly HeldBackBookmark[]): Promise<void> {
+    return this.area.set(SYNC_KEYS.heldBackBookmarks, heldBack);
   }
 
   /** User settings, merged over defaults (so new options always have a value). */

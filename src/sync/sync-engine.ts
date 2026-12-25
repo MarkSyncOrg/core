@@ -13,19 +13,23 @@ import {
 import {
   acceptBookmarkTree,
   acceptBookmarkTreeWithReport,
+  bookmarksMissingFrom,
   type BookmarkUrlPolicy,
+  isSyncableBookmarkUrl,
   reinstateRemovedBookmarks,
   type SanitizeResult,
-  sanitizeBookmarkTree,
+  sanitizeBookmarkTreeWithReport,
 } from '../bookmarks/validate.js';
 import { decryptData, encryptData, getPasswordHash } from '../crypto/crypto.js';
 import {
+  InvalidBookmarkDataError,
   InvalidCredentialsError,
+  SyncConflictError,
   SyncDirectionError,
   SyncNotEnabledError,
   SyncNotFoundError,
 } from '../errors.js';
-import type { SyncDirection, SyncInfo, SyncStore } from '../storage/sync-store.js';
+import type { HeldBackBookmark, SyncDirection, SyncInfo, SyncStore } from '../storage/sync-store.js';
 import type { BookmarkProvider } from './bookmark-provider.js';
 import { threeWayMerge } from './merge.js';
 
@@ -81,6 +85,15 @@ export type SyncOutcome = 'idle' | 'pushed' | 'pulled' | 'merged' | 'skipped' | 
  * something, while `enableExistingSync` uploads rather than applies on a `push-only`
  * device, so joining a sync cannot become the single overwrite the setting exists to
  * prevent.
+ *
+ * What this device will not carry (see `syncBookmarklets`) is excluded in both directions,
+ * and excluded never means deleted. Its own such nodes stay in the browser, and the ones
+ * the service holds are remembered as "held back" and put into every payload it uploads,
+ * so a device with the option off, or a browser that refuses such nodes, cannot erase
+ * another device's bookmarklets.
+ *
+ * The policy is read once per operation and passed down. Settings can change while one is
+ * running, and an operation that sanitised its two sides differently would lose nodes.
  */
 export class SyncEngine {
   private readonly store: SyncStore;
@@ -103,18 +116,17 @@ export class SyncEngine {
     const api = this.createApi(serviceUrl);
     await api.getInfo();
 
+    const policy = await this.urlPolicy();
     const created = await api.createSync(this.appVersion);
     const passwordHash = await getPasswordHash(password, created.id);
 
-    const lastUpdated = await this.uploadLocal(api, created.id, passwordHash, created.lastUpdated, {
+    const info = { serviceUrl, syncId: created.id, passwordHash };
+    const lastUpdated = await this.uploadLocal(api, info, policy, created.lastUpdated, {
       version: this.appVersion,
+      heldBack: [],
     });
 
-    await this.persist(
-      { serviceUrl, syncId: created.id, passwordHash },
-      created.version,
-      lastUpdated,
-    );
+    await this.persist(info, created.version, lastUpdated);
     return created.id;
   }
 
@@ -138,60 +150,73 @@ export class SyncEngine {
     const api = this.createApi(serviceUrl);
     await api.getInfo();
 
+    const policy = await this.urlPolicy();
     const passwordHash = await getPasswordHash(password, syncId);
+    const info = { serviceUrl, syncId, passwordHash };
     const remote = await api.getSync(syncId);
-    const bookmarks = await this.decryptBookmarks(remote.bookmarks, passwordHash);
+    const { bookmarks, removed } = await this.decryptBookmarks(
+      remote.bookmarks,
+      passwordHash,
+      policy,
+    );
 
     if ((await this.getDirection()) === 'push-only') {
-      const lastUpdated = await this.uploadLocal(api, syncId, passwordHash, remote.lastUpdated, {
+      const lastUpdated = await this.uploadLocal(api, info, policy, remote.lastUpdated, {
         reference: bookmarks,
+        heldBack: removed,
       });
-      await this.persist({ serviceUrl, syncId, passwordHash }, remote.version, lastUpdated);
+      await this.persist(info, remote.version, lastUpdated);
       return;
     }
 
-    await this.applyRemote(bookmarks);
-    await this.persist({ serviceUrl, syncId, passwordHash }, remote.version, remote.lastUpdated);
+    await this.applyRemote(bookmarks, removed, policy);
+    await this.persist(info, remote.version, remote.lastUpdated);
   }
 
   /**
    * Pulls remote bookmarks into the browser when the sync changed since the last pull.
-   * Returns true when local bookmarks were updated.
+   * Returns true when local bookmarks were updated. Local edits are not merged but replaced,
+   * as they always were; {@link sync} is the operation that keeps both.
    */
   async pull(): Promise<boolean> {
-    const { api, info } = await this.requireSync();
+    const { api, info, policy } = await this.requireSync();
     await this.requireDirection('pull');
 
     const remoteLastUpdated = await api.getLastUpdated(info.syncId);
     const localLastUpdated = await this.store.getLastUpdated();
-    if (remoteLastUpdated === localLastUpdated) {
+    if (remoteLastUpdated === localLastUpdated && !(await this.hasNewlyAccepted(api, info, policy))) {
       return false;
     }
-
-    const remote = await api.getSync(info.syncId);
-    const bookmarks = await this.decryptBookmarks(remote.bookmarks, info.passwordHash);
-    await this.applyRemote(bookmarks);
-    await this.store.setLastUpdated(remote.lastUpdated);
+    await this.download(api, info, policy);
     return true;
   }
 
   /**
    * Pushes the browser's current bookmarks to the service. Throws SyncConflictError if
-   * the remote sync changed since the last pull; the caller should pull and retry.
+   * the remote sync changed since the last pull, or if it holds bookmarks this device has
+   * only just started accepting; the caller should pull and retry.
    *
    * A `push-only` device uploads against the service's current timestamp instead, so it
    * never conflicts: it is the source, and pulling — the only way to resolve a conflict —
    * is exactly what it is not allowed to do.
    */
   async push(): Promise<void> {
-    await this.pushLocal();
+    const { api, info, policy } = await this.requireSync();
+    if ((await this.getDirection()) === 'two-way' && (await this.hasNewlyAccepted(api, info, policy))) {
+      // Uploading now would read as "this device deleted them".
+      throw new SyncConflictError('The sync holds bookmarks this device has not applied yet');
+    }
+    await this.pushLocal(policy);
   }
 
   /**
    * {@link push}, naming the tree that supplies what this browser cannot hold when that is
    * not the cached one (see {@link localBookmarks}).
    */
-  private async pushLocal(reference?: readonly Bookmark[]): Promise<void> {
+  private async pushLocal(
+    policy: BookmarkUrlPolicy,
+    reference?: readonly Bookmark[],
+  ): Promise<void> {
     const { api, info } = await this.requireSync();
     await this.requireDirection('push');
 
@@ -199,11 +224,7 @@ export class SyncEngine {
       (await this.getDirection()) === 'push-only'
         ? await api.getLastUpdated(info.syncId)
         : await this.store.getLastUpdated();
-    const newLastUpdated = await this.uploadLocal(
-      api,
-      info.syncId,
-      info.passwordHash,
-      lastUpdated,
+    const newLastUpdated = await this.uploadLocal(api, info, policy, lastUpdated,
       { reference },
     );
     await this.store.setLastUpdated(newLastUpdated);
@@ -219,57 +240,65 @@ export class SyncEngine {
    * caller should retry.
    */
   async sync(): Promise<SyncOutcome> {
-    const { api, info } = await this.requireSync();
+    const { api, info, policy } = await this.requireSync();
 
     const remoteLastUpdated = await api.getLastUpdated(info.syncId);
     const localLastUpdated = await this.store.getLastUpdated();
-    const remoteChanged = remoteLastUpdated !== localLastUpdated;
-    const dirty = await this.isDirty();
-
     const direction = await this.getDirection();
+    // A push-only device applies nothing, so what it newly accepts makes no difference.
+    const remoteChanged =
+      remoteLastUpdated !== localLastUpdated ||
+      (direction !== 'push-only' && (await this.hasNewlyAccepted(api, info, policy)));
+    const dirty = await this.isDirtyUnder(policy);
+
     if (direction === 'push-only') {
-      return this.syncPushOnly(api, info, remoteLastUpdated, remoteChanged, dirty);
+      return this.syncPushOnly(api, info, policy, remoteLastUpdated, remoteChanged, dirty);
     }
     if (direction === 'pull-only') {
-      return this.syncPullOnly(api, info, remoteChanged, dirty);
+      return this.syncPullOnly(api, info, policy, remoteChanged, dirty);
     }
 
     if (!remoteChanged) {
       if (!dirty) {
         return 'idle';
       }
-      await this.push();
+      await this.pushLocal(policy);
       return 'pushed';
     }
     if (!dirty) {
-      await this.pull();
+      await this.download(api, info, policy);
       return 'pulled';
     }
 
     // Both sides changed: download remote, three-way merge against the cached base,
     // apply the result locally, then upload it against the timestamp we merged from.
     const remote = await api.getSync(info.syncId);
-    const remoteTree = await this.decryptBookmarks(remote.bookmarks, info.passwordHash);
-    const cached = await this.store.getCachedBookmarks();
-    const base = cached ? deserializeBookmarks(cached) : [];
-    const local = await this.localBookmarks();
+    const { bookmarks: remoteTree, removed } = await this.decryptBookmarks(
+      remote.bookmarks,
+      info.passwordHash,
+      policy,
+    );
+    const base = await this.cachedBookmarks(policy);
+    const local = await this.localBookmarks(policy);
 
     const merged = threeWayMerge(base, local, remoteTree);
-    await this.writeLocal(merged);
+    await this.writeLocal(merged, policy);
+    const refused = await this.refusedFrom(merged, policy);
+    const heldBack = [...removed, ...refused];
     // Until the upload succeeds, what this device shares with the service is the revision
     // it just merged in, not the merge itself. Caching the merge here would make a failed
     // upload look synced, and the next pull would erase the local edits it carries. Only
     // recorded once the browser holds the merge: any earlier, and an interruption would
-    // make the remote's additions look like local deletions.
-    await this.store.setCachedBookmarks(canonicalizeBookmarks(remoteTree));
+    // make the remote's additions look like local deletions. So would caching a node the
+    // browser refused.
+    const refusedUrls = new Set(refused.map(({ bookmark }) => bookmark.url));
+    const shared = withoutUrls(remoteTree, refusedUrls);
+    await this.store.setCachedState(canonicalizeBookmarks(shared), heldBack);
     await this.store.setLastUpdated(remote.lastUpdated);
-    const newLastUpdated = await this.uploadLocal(
-      api,
-      info.syncId,
-      info.passwordHash,
-      remote.lastUpdated,
-      { reference: merged },
-    );
+    const newLastUpdated = await this.uploadLocal(api, info, policy, remote.lastUpdated, {
+      reference: merged,
+      heldBack,
+    });
     await this.store.setLastUpdated(newLastUpdated);
     return 'merged';
   }
@@ -294,6 +323,7 @@ export class SyncEngine {
   private async syncPushOnly(
     api: ApiClient,
     info: SyncInfo,
+    policy: BookmarkUrlPolicy,
     remoteLastUpdated: string,
     remoteChanged: boolean,
     dirty: boolean,
@@ -301,11 +331,7 @@ export class SyncEngine {
     if (!dirty) {
       return remoteChanged ? 'skipped' : 'idle';
     }
-    const newLastUpdated = await this.uploadLocal(
-      api,
-      info.syncId,
-      info.passwordHash,
-      remoteLastUpdated,
+    const newLastUpdated = await this.uploadLocal(api, info, policy, remoteLastUpdated,
     );
     await this.store.setLastUpdated(newLastUpdated);
     return 'pushed';
@@ -325,22 +351,19 @@ export class SyncEngine {
   private async syncPullOnly(
     api: ApiClient,
     info: SyncInfo,
+    policy: BookmarkUrlPolicy,
     remoteChanged: boolean,
     dirty: boolean,
   ): Promise<SyncOutcome> {
     if (remoteChanged) {
-      const remote = await api.getSync(info.syncId);
-      const bookmarks = await this.decryptBookmarks(remote.bookmarks, info.passwordHash);
-      await this.applyRemote(bookmarks);
-      await this.store.setLastUpdated(remote.lastUpdated);
+      await this.download(api, info, policy);
       return 'pulled';
     }
-    const cached = dirty ? await this.store.getCachedBookmarks() : undefined;
-    if (cached === undefined) {
-      // `isDirty` is false without a cached tree, so this is the genuinely-idle case.
+    if (!dirty) {
       return 'idle';
     }
-    await this.applyRemote(deserializeBookmarks(cached));
+    const heldBack = await this.heldBack(api, info, policy);
+    await this.applyRemote(await this.cachedBookmarks(policy), heldBack, policy);
     return 'reverted';
   }
 
@@ -350,12 +373,9 @@ export class SyncEngine {
    * Use when a device is stuck in conflict and the server copy is the source of truth.
    */
   async forcePull(): Promise<void> {
-    const { api, info } = await this.requireSync();
+    const { api, info, policy } = await this.requireSync();
     await this.requireDirection('pull');
-    const remote = await api.getSync(info.syncId);
-    const bookmarks = await this.decryptBookmarks(remote.bookmarks, info.passwordHash);
-    await this.applyRemote(bookmarks);
-    await this.store.setLastUpdated(remote.lastUpdated);
+    await this.download(api, info, policy);
   }
 
   /**
@@ -364,14 +384,10 @@ export class SyncEngine {
    * Use when a device is stuck in conflict and the local copy is the source of truth.
    */
   async forcePush(): Promise<void> {
-    const { api, info } = await this.requireSync();
+    const { api, info, policy } = await this.requireSync();
     await this.requireDirection('push');
     const remoteLastUpdated = await api.getLastUpdated(info.syncId);
-    const newLastUpdated = await this.uploadLocal(
-      api,
-      info.syncId,
-      info.passwordHash,
-      remoteLastUpdated,
+    const newLastUpdated = await this.uploadLocal(api, info, policy, remoteLastUpdated,
     );
     await this.store.setLastUpdated(newLastUpdated);
   }
@@ -385,6 +401,7 @@ export class SyncEngine {
    * Unlike a pull, this replaces the local tree wholesale: nodes this device will not
    * carry (see `syncBookmarklets`) are not preserved, because the user asked for these
    * bookmarks and not the current ones.
+   * Bookmarklets the *service* holds and this device does not carry are kept there.
    * Use `acceptBookmarkTreeWithReport` on the backup if you want to tell them what the
    * restored file itself lost to sanitisation.
    *
@@ -395,16 +412,19 @@ export class SyncEngine {
   async restore(bookmarks: Bookmark[]): Promise<void> {
     // Restored trees usually come from a backup file, so validate here too rather than
     // trusting the caller to have done it.
-    const restored = acceptBookmarkTree(bookmarks, await this.urlPolicy());
+    const policy = await this.urlPolicy();
+    const restored = acceptBookmarkTree(bookmarks, policy);
     if (await this.store.isSyncEnabled()) {
       if ((await this.getDirection()) === 'pull-only') {
-        await this.applyRemote(restored, false);
+        const { api, info } = await this.requireSync();
+        const heldBack = await this.heldBack(api, info, policy);
+        await this.applyRemote(restored, heldBack, policy, false);
         return;
       }
       // The upload refreshes the cache, and only if it succeeds: until then the restored
       // tree is an un-pushed local edit, and has to read as one to be retried.
-      await this.writeLocal(restored, false);
-      await this.pushLocal(restored);
+      await this.writeLocal(restored, policy, false);
+      await this.pushLocal(policy, restored);
     } else {
       await this.provider.setBookmarks(restored);
     }
@@ -415,12 +435,17 @@ export class SyncEngine {
    * there are local edits not yet pushed. Used to avoid overwriting them on auto-pull.
    */
   async isDirty(): Promise<boolean> {
-    const cached = await this.store.getCachedBookmarks();
-    if (cached === undefined) {
+    return this.isDirtyUnder(await this.urlPolicy());
+  }
+
+  private async isDirtyUnder(policy: BookmarkUrlPolicy): Promise<boolean> {
+    if ((await this.store.getCachedBookmarks()) === undefined) {
       return false;
     }
-    const current = canonicalizeBookmarks(await this.localBookmarks(deserializeBookmarks(cached)));
-    return current !== cached;
+    // Both sides under today's policy: turning bookmarklets off is not a local edit.
+    const cached = await this.cachedBookmarks(policy);
+    const current = canonicalizeBookmarks(await this.localBookmarks(policy, cached));
+    return current !== canonicalizeBookmarks(cached);
   }
 
   /** Disables sync and clears all persisted sync state (browser bookmarks are kept). */
@@ -453,10 +478,9 @@ export class SyncEngine {
   /**
    * What this device is willing to carry, from settings.
    *
-   * Read on every tree that crosses the boundary rather than cached, so turning
-   * bookmarklets on or off takes effect on the next sync instead of the next restart.
-   * Both sides of every comparison go through the same value within one operation, which
-   * is what keeps {@link isDirty} from seeing a difference the policy itself created.
+   * Read at the start of every operation rather than cached, so turning bookmarklets on or
+   * off takes effect on the next sync instead of the next restart, and never in the middle
+   * of one: both sides of every comparison have to go through the same value.
    */
   private async urlPolicy(): Promise<BookmarkUrlPolicy> {
     return { allowBookmarklets: (await this.store.getSettings()).syncBookmarklets };
@@ -480,12 +504,16 @@ export class SyncEngine {
     }
   }
 
-  private async requireSync(): Promise<{ api: ApiClient; info: SyncInfo }> {
+  private async requireSync(): Promise<{
+    api: ApiClient;
+    info: SyncInfo;
+    policy: BookmarkUrlPolicy;
+  }> {
     const info = await this.store.getSyncInfo();
     if (!info || !(await this.store.isSyncEnabled())) {
       throw new SyncNotEnabledError();
     }
-    return { api: this.createApi(info.serviceUrl), info };
+    return { api: this.createApi(info.serviceUrl), info, policy: await this.urlPolicy() };
   }
 
   /**
@@ -510,19 +538,140 @@ export class SyncEngine {
    * callers that have just applied a remote tree pass that instead, since the cache is
    * about to be replaced by whatever this returns.
    */
-  private async localBookmarks(reference?: readonly Bookmark[]): Promise<Bookmark[]> {
-    const local = (await this.readLocal()).bookmarks;
-    const from = reference ?? (await this.cachedBookmarks());
+  private async localBookmarks(
+    policy: BookmarkUrlPolicy,
+    reference?: readonly Bookmark[],
+  ): Promise<Bookmark[]> {
+    const local = (await this.readLocal(policy)).bookmarks;
+    const from = reference ?? (await this.cachedBookmarks(policy));
     const restored = restoreMissingContainers(local, from);
     return (this.provider.holdsSeparators ?? true)
       ? restored
       : restoreMissingSeparators(restored, from);
   }
 
-  /** The last-synced tree, as a tree; empty when nothing has been synced yet. */
-  private async cachedBookmarks(): Promise<Bookmark[]> {
+  /**
+   * The last-synced tree, under the given policy: `removed` is non-empty when the user
+   * turned bookmarklets off since it was cached. Empty when nothing has been synced yet.
+   */
+  private async readCached(policy: BookmarkUrlPolicy): Promise<SanitizeResult> {
     const cached = await this.store.getCachedBookmarks();
-    return cached ? deserializeBookmarks(cached) : [];
+    return cached
+      ? sanitizeBookmarkTreeWithReport(deserializeBookmarks(cached), policy)
+      : { bookmarks: [], removed: [] };
+  }
+
+  private async cachedBookmarks(policy: BookmarkUrlPolicy): Promise<Bookmark[]> {
+    return (await this.readCached(policy)).bookmarks;
+  }
+
+  /**
+   * The nodes of the last-synced revision that this device does not have, from the store,
+   * or worked out against the service when the store does not know (see
+   * `SyncStore.getHeldBackBookmarks`). Undefined when the service has moved on since.
+   */
+  private async recordedHeldBack(
+    api: ApiClient,
+    info: SyncInfo,
+  ): Promise<HeldBackBookmark[] | undefined> {
+    const recorded = await this.store.getHeldBackBookmarks();
+    if (recorded) {
+      return recorded;
+    }
+    const remote = await api.getSync(info.syncId);
+    if (remote.lastUpdated !== (await this.store.getLastUpdated())) {
+      return undefined;
+    }
+    const tree = await this.readableRemote(remote.bookmarks, info.passwordHash);
+    const { bookmarks: cached } = await this.readCached({ allowBookmarklets: true });
+    const heldBack = bookmarksMissingFrom(tree, cached);
+    await this.store.setHeldBackBookmarks(heldBack);
+    return heldBack;
+  }
+
+  /**
+   * {@link recordedHeldBack}, plus what this device applied before the user turned
+   * bookmarklets off. Empty when the service has moved on: the next download records anew,
+   * and an upload in between conflicts.
+   */
+  private async heldBack(
+    api: ApiClient,
+    info: SyncInfo,
+    policy: BookmarkUrlPolicy,
+  ): Promise<HeldBackBookmark[]> {
+    const recorded = (await this.recordedHeldBack(api, info)) ?? [];
+    return [...recorded, ...(await this.readCached(policy)).removed];
+  }
+
+  /**
+   * Whether the last-synced revision holds nodes this device did not apply but would now,
+   * because the user turned bookmarklets on. The service's timestamp has not moved, so
+   * without this check the device would report `idle`, and its next upload would delete them.
+   */
+  private async hasNewlyAccepted(
+    api: ApiClient,
+    info: SyncInfo,
+    policy: BookmarkUrlPolicy,
+  ): Promise<boolean> {
+    if (!policy.allowBookmarklets) {
+      return false;
+    }
+    const recorded = await this.recordedHeldBack(api, info);
+    return (
+      recorded === undefined ||
+      recorded.some(
+        ({ bookmark, refused }) => !refused && isSyncableBookmarkUrl(bookmark.url, policy),
+      )
+    );
+  }
+
+  /**
+   * The nodes an upload against `lastUpdated` has to carry for the devices that do have
+   * them. Read from the service when that is not the revision this device last saw (a
+   * `push-only` upload, a force push), since the record describes another one.
+   */
+  private async heldBackAt(
+    api: ApiClient,
+    info: SyncInfo,
+    policy: BookmarkUrlPolicy,
+    lastUpdated: string | undefined,
+  ): Promise<HeldBackBookmark[]> {
+    if (lastUpdated === (await this.store.getLastUpdated())) {
+      return this.heldBack(api, info, policy);
+    }
+    const recorded = (await this.store.getHeldBackBookmarks()) ?? [];
+    const refusedUrls = new Set(
+      recorded.filter(({ refused }) => refused).map(({ bookmark }) => bookmark.url),
+    );
+    const remote = await api.getSync(info.syncId);
+    const tree = await this.readableRemote(remote.bookmarks, info.passwordHash);
+    return sanitizeBookmarkTreeWithReport(tree).removed.map((node) =>
+      refusedUrls.has(node.bookmark.url) ? { ...node, refused: true } : node,
+    );
+  }
+
+  /**
+   * The whole of a remote tree, or an empty one if it cannot be read: there is nothing to
+   * preserve then, and overwriting it is what a force push is for.
+   */
+  private async readableRemote(encrypted: string, passwordHash: string): Promise<Bookmark[]> {
+    try {
+      return await this.decryptTree(encrypted, passwordHash);
+    } catch (err) {
+      if (err instanceof InvalidCredentialsError || err instanceof InvalidBookmarkDataError) {
+        return [];
+      }
+      throw err;
+    }
+  }
+
+  /** The nodes of a tree just written to the browser that the browser did not keep. */
+  private async refusedFrom(
+    written: Bookmark[],
+    policy: BookmarkUrlPolicy,
+  ): Promise<HeldBackBookmark[]> {
+    const kept = await this.localBookmarks(policy, written);
+    return bookmarksMissingFrom(written, kept).map((node) => ({ ...node, refused: true }));
   }
 
   /**
@@ -531,22 +680,41 @@ export class SyncEngine {
    * is not absolute). {@link applyRemote} needs the second half: those nodes exist only
    * in the browser, so a destructive write has to put them back.
    */
-  private async readLocal(): Promise<SanitizeResult> {
-    return acceptBookmarkTreeWithReport(await this.provider.getBookmarks(), await this.urlPolicy());
+  private async readLocal(policy: BookmarkUrlPolicy): Promise<SanitizeResult> {
+    return acceptBookmarkTreeWithReport(await this.provider.getBookmarks(), policy);
   }
 
-  /** Encrypts and uploads the browser's current bookmarks, updating the cache. */
+  /**
+   * Encrypts and uploads the browser's current bookmarks, updating the cache.
+   *
+   * The nodes held back from this device go into the payload but not into the cache, which
+   * keeps mirroring what the device itself carries. Ones the policy accepts by now are left
+   * out: the callers that get here with any are replacing the service's tree on purpose.
+   */
   private async uploadLocal(
     api: ApiClient,
-    syncId: string,
-    passwordHash: string,
+    info: SyncInfo,
+    policy: BookmarkUrlPolicy,
     lastUpdated: string | undefined,
-    { version, reference }: { version?: string; reference?: readonly Bookmark[] } = {},
+    {
+      version,
+      reference,
+      heldBack,
+    }: {
+      version?: string;
+      reference?: readonly Bookmark[];
+      heldBack?: readonly HeldBackBookmark[];
+    } = {},
   ): Promise<string> {
-    const local = assignIds(await this.localBookmarks(reference));
-    const encrypted = await encryptData(serializeBookmarks(local), passwordHash);
-    const newLastUpdated = await api.updateSync(syncId, encrypted, lastUpdated, version);
-    await this.store.setCachedBookmarks(canonicalizeBookmarks(local));
+    const known = heldBack ?? (await this.heldBackAt(api, info, policy, lastUpdated));
+    const carried = known.filter(
+      ({ bookmark, refused }) => refused || !isSyncableBookmarkUrl(bookmark.url, policy),
+    );
+    const local = await this.localBookmarks(policy, reference);
+    const payload = assignIds(reinstateRemovedBookmarks(local, carried));
+    const encrypted = await encryptData(serializeBookmarks(payload), info.passwordHash);
+    const newLastUpdated = await api.updateSync(info.syncId, encrypted, lastUpdated, version);
+    await this.store.setCachedState(canonicalizeBookmarks(local), carried);
     return newLastUpdated;
   }
 
@@ -563,10 +731,14 @@ export class SyncEngine {
    * @param preserveLocalUnsafe pass false for a restore, where replacing the whole local
    * tree — bookmarklets included — is what the user asked for.
    */
-  private async writeLocal(bookmarks: Bookmark[], preserveLocalUnsafe = true): Promise<void> {
+  private async writeLocal(
+    bookmarks: Bookmark[],
+    policy: BookmarkUrlPolicy,
+    preserveLocalUnsafe = true,
+  ): Promise<void> {
     let local = bookmarks;
     if (preserveLocalUnsafe) {
-      const { removed } = await this.readLocal();
+      const { removed } = await this.readLocal(policy);
       local = reinstateRemovedBookmarks(bookmarks, removed);
     }
     await this.provider.setBookmarks(local);
@@ -587,13 +759,44 @@ export class SyncEngine {
    * instead would leave the device dirty the instant a pull finished, so it would push
    * that difference straight back and pull it in again on the next pass, forever.
    */
-  private async applyRemote(bookmarks: Bookmark[], preserveLocalUnsafe = true): Promise<void> {
-    await this.writeLocal(bookmarks, preserveLocalUnsafe);
-    const applied = await this.localBookmarks(bookmarks);
-    await this.store.setCachedBookmarks(canonicalizeBookmarks(applied));
+  private async applyRemote(
+    bookmarks: Bookmark[],
+    heldBack: readonly HeldBackBookmark[],
+    policy: BookmarkUrlPolicy,
+    preserveLocalUnsafe = true,
+  ): Promise<void> {
+    await this.writeLocal(bookmarks, policy, preserveLocalUnsafe);
+    const applied = await this.localBookmarks(policy, bookmarks);
+    const refused = await this.refusedFrom(bookmarks, policy);
+    await this.store.setCachedState(canonicalizeBookmarks(applied), [...heldBack, ...refused]);
   }
 
-  private async decryptBookmarks(encrypted: string, passwordHash: string): Promise<Bookmark[]> {
+  /** Downloads the service's current revision and applies it, whatever this device holds. */
+  private async download(
+    api: ApiClient,
+    info: SyncInfo,
+    policy: BookmarkUrlPolicy,
+  ): Promise<void> {
+    const remote = await api.getSync(info.syncId);
+    const { bookmarks, removed } = await this.decryptBookmarks(
+      remote.bookmarks,
+      info.passwordHash,
+      policy,
+    );
+    await this.applyRemote(bookmarks, removed, policy);
+    await this.store.setLastUpdated(remote.lastUpdated);
+  }
+
+  /** Decrypts a payload, split into what this device carries and what it holds back. */
+  private async decryptBookmarks(
+    encrypted: string,
+    passwordHash: string,
+    policy: BookmarkUrlPolicy,
+  ): Promise<SanitizeResult> {
+    return sanitizeBookmarkTreeWithReport(await this.decryptTree(encrypted, passwordHash), policy);
+  }
+
+  private async decryptTree(encrypted: string, passwordHash: string): Promise<Bookmark[]> {
     let json: string;
     try {
       json = await decryptData(encrypted, passwordHash);
@@ -602,7 +805,7 @@ export class SyncEngine {
     }
     // Validation failures stay outside the catch above: a malformed tree is not a wrong
     // password, and reporting it as one would send users chasing their credentials.
-    return json ? sanitizeBookmarkTree(deserializeBookmarks(json), await this.urlPolicy()) : [];
+    return json ? deserializeBookmarks(json) : [];
   }
 
   private async persist(info: SyncInfo, version: string, lastUpdated: string): Promise<void> {
@@ -611,4 +814,13 @@ export class SyncEngine {
     await this.store.setLastUpdated(lastUpdated);
     await this.store.setSyncEnabled(true);
   }
+}
+
+/** A copy of the tree without the nodes that have one of the given URLs. */
+function withoutUrls(nodes: Bookmark[], urls: ReadonlySet<string | undefined>): Bookmark[] {
+  return nodes
+    .filter((node) => node.url === undefined || !urls.has(node.url))
+    .map((node) =>
+      node.children ? { ...node, children: withoutUrls(node.children, urls) } : node,
+    );
 }

@@ -1,3 +1,4 @@
+import { InvalidBookmarkDataError } from '../errors.js';
 import { validateBookmarkTree } from './validate.js';
 
 // The xBrowserSync bookmark data model and the pure transforms used to convert a
@@ -250,5 +251,11 @@ export function serializeBookmarks(bookmarks: Bookmark[]): string {
  * @throws {InvalidBookmarkDataError} if the payload is not a well-formed bookmark tree.
  */
 export function deserializeBookmarks(json: string): Bookmark[] {
-  return validateBookmarkTree(JSON.parse(json));
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw new InvalidBookmarkDataError('Bookmark data is not valid JSON');
+  }
+  return validateBookmarkTree(value);
 }
