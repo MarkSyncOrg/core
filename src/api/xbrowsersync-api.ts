@@ -175,7 +175,12 @@ export class XbrowsersyncApi {
     if (!data.lastUpdated) {
       throw new UnexpectedResponseError();
     }
-    return { ...data, bookmarks: data.bookmarks ?? '' };
+    // The types are not checked at runtime, and a falsy non-string would read as "empty".
+    const bookmarks: unknown = data.bookmarks ?? '';
+    if (typeof bookmarks !== 'string') {
+      throw new UnexpectedResponseError();
+    }
+    return { ...data, bookmarks };
   }
 
   /** Returns the sync's last-updated timestamp (used for change detection). */

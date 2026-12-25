@@ -116,6 +116,12 @@ This is inherent to the xBrowserSync protocol. Two practical mitigations:
 - Encourage users to keep periodic local backups via `buildBackup`, which is the only
   copy outside the service's control.
 
+The service can also answer with no payload at all, which no key authenticates. The engine
+never takes that for an empty sync: `enableExistingSync` throws `SyncNotUploadedError`,
+because the password cannot be checked against nothing, and a device that has synced before
+throws `UnexpectedResponseError` and keeps its bookmarks. `forcePush` is the way out if the
+service really lost the data. Show the user the message of both errors.
+
 ## Reporting
 
 Please report suspected vulnerabilities privately through the repository's security

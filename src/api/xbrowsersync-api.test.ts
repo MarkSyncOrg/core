@@ -8,6 +8,7 @@ import {
   SyncConflictError,
   SyncNotFoundError,
   UnsupportedApiVersionError,
+  UnexpectedResponseError,
 } from '../errors';
 import { XbrowsersyncApi } from './xbrowsersync-api';
 
@@ -135,6 +136,15 @@ describe('XbrowsersyncApi.getSync', () => {
     mockFetch(() => jsonResponse({ version: '1.1.13', lastUpdated: '2026-01-01T00:00:00.000Z' }));
     const data = await new XbrowsersyncApi(SERVICE_URL).getSync(SYNC_ID);
     expect(data.bookmarks).toBe('');
+  });
+
+  it.each([0, false, [], {}])('rejects bookmarks that are not a string: %j', async (bookmarks) => {
+    mockFetch(() =>
+      jsonResponse({ bookmarks, version: '1.1.13', lastUpdated: '2026-01-01T00:00:00.000Z' }),
+    );
+    await expect(new XbrowsersyncApi(SERVICE_URL).getSync(SYNC_ID)).rejects.toBeInstanceOf(
+      UnexpectedResponseError,
+    );
   });
 
   it('maps 401 to SyncNotFoundError', async () => {

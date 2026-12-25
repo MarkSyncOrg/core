@@ -129,9 +129,10 @@ describe('SyncEngine.enableExistingSync', () => {
     );
   });
 
-  it('applies an empty tree for an empty sync', async () => {
+  it('applies an uploaded tree that holds no bookmarks', async () => {
+    const bookmarks = await encryptData('[]', await getPasswordHash('pw', SYNC_ID));
     const api = fakeApi({
-      getSync: vi.fn(async () => ({ bookmarks: '', version: APP_VERSION, lastUpdated: 'T9' })),
+      getSync: vi.fn(async () => ({ bookmarks, version: APP_VERSION, lastUpdated: 'T9' })),
     });
     const { provider, engine } = buildEngine(api);
     await engine.enableExistingSync(SERVICE_URL, SYNC_ID, 'pw');

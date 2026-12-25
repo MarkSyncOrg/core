@@ -24,6 +24,12 @@ export class UnsupportedApiVersionError extends XbsError {}
 /** The requested sync does not exist, or the sync ID is invalid (HTTP 401). */
 export class SyncNotFoundError extends XbsError {}
 
+/**
+ * The sync exists but nothing has been uploaded to it yet, so there is no way to check a
+ * password against it.
+ */
+export class SyncNotUploadedError extends XbsError {}
+
 /** The service is not accepting new syncs (HTTP 405). */
 export class NotAcceptingNewSyncsError extends XbsError {}
 
