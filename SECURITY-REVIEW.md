@@ -326,6 +326,12 @@ Two consequences worth recording:
   keeps holding the sanitised tree so dirty detection still compares like with like. The
   nodes are still never uploaded, and a restore — an explicit whole-tree replacement —
   still replaces them.
+  The other direction had the same defect until 0.8.0: nodes filtered out of a *remote*
+  tree were missing from the device's next upload, which deleted them for everybody, and
+  turning `syncBookmarklets` on afterwards did not bring them back because the service's
+  timestamp had not moved. `SyncEngine` now records them (`heldBackBookmarks`), carries them
+  through its uploads and applies them once the policy accepts them. The record is of
+  untrusted nodes that never reach the browser while the option is off.
 
 - **Two policies, not one** (MarkSyncOrg/app-next#37, fixed after this review). The
   original allowlist answered "may this be rendered as a link?" and was then used to
